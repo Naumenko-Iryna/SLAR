@@ -82,9 +82,8 @@ def generate_mesh(poly, edge_types, target_angle, max_area, max_iter=150):
     tri = Delaunay(pts)
     simplices = tri.simplices[path.contains_points(np.mean(pts[tri.simplices], axis=1), radius=-1e-5)]
     
-    # Визначаємо мітки вузлів та знаходимо всі граничні ребра (пари вузлів на кожному боці полігона)
     boundaries = [0] * len(pts)
-    boundary_edges = [] # список кортежів (node_i, node_j, edge_type)
+    boundary_edges = []
     
     for i in range(n_v):
         p1, p2 = poly[i], poly[(i+1)%n_v]
@@ -92,18 +91,13 @@ def generate_mesh(poly, edge_types, target_angle, max_area, max_iter=150):
         edge_nodes = []
         for idx, p in enumerate(pts):
             if abs(np.linalg.norm(p - p1) + np.linalg.norm(p2 - p) - edge_len) < 1e-4:
-                # Пріоритет умови Діріхле (1) у кутових точках
                 if boundaries[idx] != 1:
                     boundaries[idx] = edge_types[i]
-                dist_from_p1 = np.linalg.norm(p - p1)
-                edge_nodes.append((dist_from_p1, idx))
+                edge_nodes.append((np.linalg.norm(p - p1), idx))
         
-        # Сортуємо вузли вздовж ребра, щоб сформувати послідовні граничні відрізки
         edge_nodes.sort(key=lambda x: x[0])
         for k in range(len(edge_nodes) - 1):
-            n1 = edge_nodes[k][1]
-            n2 = edge_nodes[k+1][1]
-            boundary_edges.append((n1, n2, edge_types[i]))
+            boundary_edges.append((edge_nodes[k][1], edge_nodes[k+1][1], edge_types[i]))
             
     return pts, simplices, boundaries, boundary_edges
 
@@ -148,112 +142,39 @@ def build_fem_matrices(nodes, elements, a11, a22, d_c, f_c):
 # ЧАСТИНА 3: ГРАНИЧНІ УМОВИ ТА РОЗВ'ЯЗОК (ЛР №4)
 # ==========================================
 
-def apply_bc_and_solve(A_base, B_base, nodes, boundaries, boundary_edges, bc_params):
-    """
-    1. Накладання природних граничних умов (Неймана - тип 2, Робіна - тип 3) через контурні інтеграли.
-    2. Накладання головних граничних умов (Діріхле - тип 1) шляхом модифікації рядків/стовпців.
-    3. Розв'язання модифікованої СЛАР A_mod * U = B_mod.
-    """
+def apply_bc_and_solve(A_base, B_base, nodes, boundaries, boundary_edges, u1_func, q2_func, sigma_beta, uc_func):
     A_mod = A_base.copy()
     B_mod = B_base.copy()
-    
-    mode = bc_params['mode']
-    
-    if mode == "Аналітичний тест (Верифікація)":
-        # Точний розв'язок: u(x,y) = -x^2 / 20 - y^2 / 20 + 1
-        # Для a11=8, a22=2, d=0: -8*(-1/10) - 2*(-1/10) = 0.8 + 0.2 = 1.0 (точно відповідає f=1!)
-        u_exact_func = lambda x, y: -(x**2)/20.0 - (y**2)/20.0 + 1.0
-        du_dx_func = lambda x, y: -x / 10.0
-        du_dy_func = lambda x, y: -y / 10.0
-        
-        sigma_beta = bc_params['sigma_beta']
-        
-        # 1. Природні умови (Неймана та Робіна) по граничних ребрах
-        for n1, n2, b_type in boundary_edges:
-            if b_type in (2, 3):
-                p1, p2 = nodes[n1], nodes[n2]
-                L = np.linalg.norm(p2 - p1)
-                mid = 0.5 * (p1 + p2)
-                
-                # Зовнішня нормаль (вектор вздовж ребра (dx, dy) -> нормаль (dy, -dx)/L для обходу проти год. стрілки)
-                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-                nx, ny = dy / L, -dx / L
-                
-                # Потік Nu = a11 * du/dx * nx + a22 * du/dy * ny у середній точці ребра
-                flux_mid = bc_params['a11'] * du_dx_func(mid[0], mid[1]) * nx + \
-                           bc_params['a22'] * du_dy_func(mid[0], mid[1]) * ny
-                
-                if b_type == 2:
-                    # Умова Неймана: Nu = q_N
-                    B_mod[n1] += flux_mid * L / 2.0
-                    B_mod[n2] += flux_mid * L / 2.0
-                elif b_type == 3:
-                    # Умова Робіна: Nu + sigma_beta * u = sigma_beta * u_c
-                    u_mid = u_exact_func(mid[0], mid[1])
-                    rhs_robin = flux_mid + sigma_beta * u_mid
-                    
-                    R_e = sigma_beta * (L / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]])
-                    P_e = rhs_robin * (L / 2.0) * np.array([1.0, 1.0])
-                    
-                    idx_pair = [n1, n2]
-                    for i in range(2):
-                        B_mod[idx_pair[i]] += P_e[i]
-                        for j in range(2):
-                            A_mod[idx_pair[i], idx_pair[j]] += R_e[i, j]
-                            
-        # 2. Головні умови (Діріхле - тип 1)
-        for idx, b_type in enumerate(boundaries):
-            if b_type == 1:
-                u_val = u_exact_func(nodes[idx][0], nodes[idx][1])
-                # Симетрична редукція (перенесення відомих значень у праву частину для збереження симетрії A_mod)
-                for row in range(len(nodes)):
-                    if row != idx and boundaries[row] != 1:
-                        B_mod[row] -= A_mod[row, idx] * u_val
-                A_mod[idx, :] = 0.0
-                A_mod[:, idx] = 0.0
-                A_mod[idx, idx] = 1.0
-                B_mod[idx] = u_val
-                
-        u_exact_nodes = np.array([u_exact_func(p[0], p[1]) for p in nodes])
-        
-    else:
-        # Користувацькі сталі крайові умови для Варіанта 12
-        u1_val = bc_params['u1']
-        q2_val = bc_params['q2']
-        sigma_beta = bc_params['sigma_beta']
-        uc_val = bc_params['uc']
-        
-        # 1. Природні умови (Неймана та Робіна)
-        for n1, n2, b_type in boundary_edges:
-            L = np.linalg.norm(nodes[n2] - nodes[n1])
-            if b_type == 2:
-                B_mod[n1] += q2_val * L / 2.0
-                B_mod[n2] += q2_val * L / 2.0
-            elif b_type == 3:
-                R_e = sigma_beta * (L / 6.0) * np.array([[2.0, 1.0], [1, 2.0]])
-                P_e = sigma_beta * uc_val * (L / 2.0) * np.array([1.0, 1.0])
-                idx_pair = [n1, n2]
-                for i in range(2):
-                    B_mod[idx_pair[i]] += P_e[i]
-                    for j in range(2):
-                        A_mod[idx_pair[i], idx_pair[j]] += R_e[i, j]
-                        
-        # 2. Головні умови (Діріхле)
-        for idx, b_type in enumerate(boundaries):
-            if b_type == 1:
-                for row in range(len(nodes)):
-                    if row != idx and boundaries[row] != 1:
-                        B_mod[row] -= A_mod[row, idx] * u1_val
-                A_mod[idx, :] = 0.0
-                A_mod[:, idx] = 0.0
-                A_mod[idx, idx] = 1.0
-                B_mod[idx] = u1_val
-                
-        u_exact_nodes = None
 
-    # 3. Розв'язання СЛАР
+    # 1. Природні умови (Неймана - тип 2, Робіна - тип 3) по граничних ребрах
+    for n1, n2, b_type in boundary_edges:
+        if b_type in (2, 3):
+            p1, p2 = nodes[n1], nodes[n2]
+            L = np.linalg.norm(p2 - p1)
+            mid = 0.5 * (p1 + p2)
+            nx, ny = (p2[1] - p1[1]) / L, -(p2[0] - p1[0]) / L
+
+            if b_type == 2:
+                q_val = q2_func(mid[0], mid[1], nx, ny)
+                B_mod[[n1, n2]] += q_val * L / 2.0
+            elif b_type == 3:
+                uc_val = uc_func(mid[0], mid[1], nx, ny)
+                A_mod[np.ix_([n1, n2], [n1, n2])] += sigma_beta * (L / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]])
+                B_mod[[n1, n2]] += sigma_beta * uc_val * (L / 2.0)
+
+    # 2. Головні умови (Діріхле - тип 1) — алгебраїчна редукція
+    for idx, b_type in enumerate(boundaries):
+        if b_type == 1:
+            u_val = u1_func(nodes[idx][0], nodes[idx][1])
+            free = [r for r in range(len(nodes)) if boundaries[r] != 1]
+            B_mod[free] -= A_mod[free, idx] * u_val
+            A_mod[idx, :] = 0.0
+            A_mod[:, idx] = 0.0
+            A_mod[idx, idx] = 1.0
+            B_mod[idx] = u_val
+
     U_sol = np.linalg.solve(A_mod, B_mod)
-    return A_mod, B_mod, U_sol, u_exact_nodes
+    return A_mod, B_mod, U_sol
 
 # ==========================================
 # ІНТЕРФЕЙС STREAMLIT
@@ -292,24 +213,34 @@ bc_mode = st.sidebar.radio(
     ["Аналітичний тест (Верифікація)", "Задані сталі значення (Варіант 12)"]
 )
 
+nodes, elements, boundaries, boundary_edges = generate_mesh(verts, b_types, target_angle, max_area)
+A, B, local_mats = build_fem_matrices(nodes, elements, a11, a22, d_c, f_c)
+
 if bc_mode == "Аналітичний тест (Верифікація)":
     st.sidebar.info("Точний розв'язок: $u(x,y) = -\\frac{x^2}{20} - \\frac{y^2}{20} + 1$")
     sigma_beta = st.sidebar.number_input("Коефіцієнт Робіна (σ/β)", value=2.0)
-    bc_params = {'mode': bc_mode, 'a11': a11, 'a22': a22, 'sigma_beta': sigma_beta}
+    
+    u_exact_func = lambda x, y: -(x**2)/20.0 - (y**2)/20.0 + 1.0
+    flux = lambda x, y, nx, ny: a11 * (-x/10.0) * nx + a22 * (-y/10.0) * ny
+    
+    u1_func = u_exact_func
+    q2_func = flux
+    uc_func = lambda x, y, nx, ny: u_exact_func(x, y) + flux(x, y, nx, ny) / sigma_beta
+    u_exact = np.array([u_exact_func(p[0], p[1]) for p in nodes])
 else:
     u1_val = st.sidebar.number_input("Умова Діріхле (Г1): u =", value=0.0)
     q2_val = st.sidebar.number_input("Умова Неймана (Г2): потік Nu =", value=0.0)
     sigma_beta = st.sidebar.number_input("Умова Робіна (Г3): σ/β =", value=2.0)
     uc_val = st.sidebar.number_input("Умова Робіна (Г3): u_c =", value=1.0)
-    bc_params = {
-        'mode': bc_mode, 'u1': u1_val, 'q2': q2_val,
-        'sigma_beta': sigma_beta, 'uc': uc_val
-    }
+    
+    u1_func = lambda x, y: u1_val
+    q2_func = lambda x, y, nx, ny: q2_val
+    uc_func = lambda x, y, nx, ny: uc_val
+    u_exact = None
 
-# ВИКОНАННЯ ВСІХ ЕТАПІВ
-nodes, elements, boundaries, boundary_edges = generate_mesh(verts, b_types, target_angle, max_area)
-A, B, local_mats = build_fem_matrices(nodes, elements, a11, a22, d_c, f_c)
-A_mod, B_mod, U_sol, u_exact = apply_bc_and_solve(A, B, nodes, boundaries, boundary_edges, bc_params)
+A_mod, B_mod, U_sol = apply_bc_and_solve(
+    A, B, nodes, boundaries, boundary_edges, u1_func, q2_func, sigma_beta, uc_func
+)
 
 angles = [get_triangle_data(nodes[s])[0] for s in elements]
 min_deg_found = min(angles) if len(angles) > 0 else 0.0
@@ -377,7 +308,6 @@ with tab3:
 with tab4:
     st.subheader("Результати розв'язання задачі МСЕ (ЛР №4)")
     
-    # Метрики перевірки
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Мін. значення u(x,y)", f"{np.min(U_sol):.5f}")
     m2.metric("Макс. значення u(x,y)", f"{np.max(U_sol):.5f}")
@@ -392,7 +322,6 @@ with tab4:
     else:
         m4.metric("Число обумовленості", f"{np.linalg.cond(A_mod):.1f}")
 
-    # Візуалізація 2D та 3D
     col_vis1, col_vis2 = st.columns(2)
     with col_vis1:
         st.write("**2D Розподіл поля розв'язку $u(x, y)$ (Ізолінії)**")
@@ -418,7 +347,6 @@ with tab4:
         ax3d.view_init(elev=28, azim=-45)
         st.pyplot(fig3d)
 
-    # Таблиця вузлових значень та порівняння з аналітичним розв'язком
     st.write("**Таблиця знайденого розв'язку у вузлах сітки**")
     b_map = {0: "Внутрішній", 1: "Діріхле (Г1)", 2: "Неймана (Г2)", 3: "Робіна (Г3)"}
     res_df = pd.DataFrame({

@@ -5,9 +5,7 @@ import matplotlib.pyplot as plt
 from scipy.spatial import Delaunay
 from matplotlib.path import Path
 
-# ==========================================
-# ЧАСТИНА 1: ГЕОМЕТРІЯ ТА ТРИАНГУЛЯЦІЯ (ЛР №1)
-# ==========================================
+# ЧАСТИНА 1: ТРИАНГУЛЯЦІЯ (ЛР №1)
 
 def get_triangle_data(pts):
     A, B, C = pts[0], pts[1], pts[2]
@@ -101,9 +99,7 @@ def generate_mesh(poly, edge_types, target_angle, max_area, max_iter=150):
             
     return pts, simplices, boundaries, boundary_edges
 
-# ==========================================
 # ЧАСТИНА 2: ПОБУДОВА БАЗОВОЇ СЛАР (ЛР №3)
-# ==========================================
 
 def build_fem_matrices(nodes, elements, a11, a22, d_c, f_c):
     N_nodes = len(nodes)
@@ -138,9 +134,7 @@ def build_fem_matrices(nodes, elements, a11, a22, d_c, f_c):
                 
     return A, B, local_mats
 
-# ==========================================
 # ЧАСТИНА 3: ГРАНИЧНІ УМОВИ ТА РОЗВ'ЯЗОК (ЛР №4)
-# ==========================================
 
 def apply_bc_and_solve(A_base, B_base, nodes, boundaries, boundary_edges, u1_func, q2_func, sigma_beta, uc_func):
     A_mod = A_base.copy()
